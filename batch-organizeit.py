@@ -1,7 +1,7 @@
 # 2023/08/03 v1.0.0 new helper batch-organizeit.py allows to run organizeit separated with diff main folders
 #  USAGE: python3 batch-organizeit.py /Volumes/XYZ/Albums --dont_keep_running_at_end --skip-filename-with-exif --delete-temp-files --delete-source
 
-import os
+import os, sys
 import subprocess
 import argparse
 import re
@@ -25,8 +25,8 @@ def create_destination_folder(source_folder, subfolder):
 def run_organize_it(src_dir, dst_dir, skip_exif=False, delete_temp=False, dont_keep_running_at_end=False, delete_source=False, text_append=None):
     # Construct the command to run the organize_it.py script
     cmd = [
-        "python3",
-        "organizeit.py",
+        sys.executable,
+        os.path.join(os.path.dirname(__file__), "organizeit.py"),
         "--src_dir",
         src_dir,
         "--dst_dir",
@@ -49,7 +49,7 @@ def run_organize_it(src_dir, dst_dir, skip_exif=False, delete_temp=False, dont_k
     print(cmd)
 
     # Run the organize_it.py script with the given parameters
-    subprocess.run(cmd)
+    subprocess.run(cmd, check=True)
 
 def main():
     parser = argparse.ArgumentParser(description="Script to organize subfolders")
@@ -71,10 +71,11 @@ def main():
         subfolder_path = os.path.join(source_folder, subfolder)
         if os.path.isdir(subfolder_path):
             destination_folder = create_destination_folder(source_folder, subfolder)
-            destination_folder_path = os.path.join(source_folder, destination_folder)
+            destination_folder_path = os.path.abspath(destination_folder)
             
             # Call run_organize_it with --append_to_filename set to the subfolder name
             run_organize_it(subfolder_path, destination_folder_path, skip_exif, delete_temp, dont_keep_running_at_end, delete_source, text_append="_"+normalize_folder_name(subfolder))
 
 if __name__ == "__main__":
     main()
+

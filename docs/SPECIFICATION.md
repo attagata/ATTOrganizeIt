@@ -1,6 +1,6 @@
 # ATTOrganizeIt 2.0 — Contexto para o Codex
 
-Adotar o nome ATTOrganizeIt para a versão 2.0. Evoluir [attagata/organizeit](https://github.com/attagata/organizeit) em Python. Conferir primeiro organizeit.py, batch-organizeit.py e a CLI atual. Preservar compatibilidade com comandos legados e documentar mudanças de segurança. Trabalhar com dados sintéticos em diretórios temporários. Não executar migração no acervo real durante o desenvolvimento.
+Adotar o nome ATTOrganizeIt para a versão 2.0. Evoluir [attagata/ATTOrganizeIt](https://github.com/attagata/ATTOrganizeIt) em Python. Conferir primeiro organizeit.py, batch-organizeit.py e a CLI atual. Preservar compatibilidade com comandos legados e documentar mudanças de segurança. Trabalhar com dados sintéticos em diretórios temporários. Não executar migração no acervo real durante o desenvolvimento.
 
 ## 01 — Data e confiança
 

@@ -1,0 +1,7 @@
+execution:
+  mode: dry-run
+performance:
+  batch_size: 100
+  metadata_workers: 2
+  transfer_workers: 1
+logs: logs

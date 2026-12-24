@@ -1,0 +1,7 @@
+kind: photos
+source: ./INBOX
+destinations:
+  photos: ./output/Photos
+  videos: ./output/Videos
+  documents: ./output/Documents
+  universal: ./output/Universal

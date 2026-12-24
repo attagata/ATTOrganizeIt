@@ -1,64 +1,32 @@
-# Organize It (Python 3)
+# ATTOrganizeIt 2.0
 
-**Author:** Anderson Tagata  
-**Version:** 1.3.3
-**Release Date:** 2023/08/03
+Organizador offline de arquivos em Python, de Anderson Tagata. A versão 2 mantém a entrada por argumentos da série 1.3 e acrescenta perfis YAML, simulação e histórico JSONL.
 
-## Overview
+## Primeiro uso no Mac
 
-**Organize It** is a Python 3 script designed to help you organize files in a source directory based on their EXIF or QuickTime metadata date. The script moves files to a destination directory, creating a folder structure based on the date and file extension. It also provides options to skip files with certain filenames, delete temporary files, and handle files with the same name by appending a sequence number.
+Execute na raiz do repositório com Python 3.10 ou superior. Se já tiver ExifTool no PATH, pule o primeiro comando.
 
-## Features
+```sh
+brew install exiftool
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install '.[test]'
+python -m unittest discover -s tests -v
+cp -R config config-local
+mkdir -p INBOX
+organizeit profiles --config config-local
+organizeit validate photos --config config-local
+organizeit run photos --config config-local --dry-run
+```
 
-- Extracts creation dates from EXIF or QuickTime metadata in image files.
-- Organizes files into a destination directory based on the date and file extension.
-- Skips files with certain filenames (e.g., containing "exif") using the `--skip-filename-with-exif` option.
-- Deletes temporary files (e.g., .DS_Store, Thumbs.db) using the `--delete-temp-files` option.
-- Forces to remove the source files using the `--delete-source` option.
-- Handles files with the same name by appending a sequence number.
+Coloque cópias de teste em INBOX. Confira os caminhos no JSONL indicado no terminal. Os perfis de exemplo usam ./output e começam em simulação. Para copiar use `organizeit run photos --config config-local --copy`. A opção `--move` remove originais após verificação e exige atenção aos caminhos montados. A CLI legada usa cópia por padrão.
 
-## Requirements
+## Guias
 
-- Python 3
-- `exiftool` library for extracting metadata from image files. Install it using the following command:
-pip install exiftool
-
-
-## Usage
-
-1. Clone the repository or download the `organize_it.py` script.
-
-2. Open a terminal or command prompt and navigate to the directory containing the `organize_it.py` script.
-
-3. Run the script with the following arguments:
-
-python organize_it.py --src_dir SOURCE_DIRECTORY --dst_dir DESTINATION_DIRECTORY [--skip-filename-with-exif] [--delete-temp-files]
-
-**Arguments:**
-- `--src_dir`: Path to the source directory. (Required)
-- `--dst_dir`: Path to the destination directory. (Required)
-- `--skip-filename-with-exif`: Optional. If set to True, the script skips files containing "exif" in the filename.
-- `--delete-temp-files`: Optional. If set to True, the script deletes temporary files (e.g., .DS_Store, Thumbs.db).
-- `--delete-source`: Optional. If set to True, the source file will be moved to the destination directory.
-
-4. The script will continuously run in an infinite loop, reorganizing files in the source directory every 5 minutes.
-
-## Example
-
-python organize_it.py --src_dir /path/to/source --dst_dir /path/to/destination --skip-filename-with-exif --delete-temp-files --delete-source
-
-
-5. Batch Helper
-
-2023/08/03 v1.0.0 new helper batch-organizeit.py allows to run organizeit separated with diff main folders
-
-USAGE: python3 batch-organizeit.py /Volumes/XYZ/Albums [--dont_keep_running_at_end] [--skip-filename-with-exif] [--delete-temp-files] [--delete-source]
-
-
-## License
-
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
-
-## Acknowledgments
-
-Special thanks to the `exiftool` library creators for providing a powerful tool to extract metadata from image files.
+- [Decisões de produto e critérios de aceite](docs/SPECIFICATION.md)
+- [Perfis, terminal e geolocalização](docs/CONFIGURATION.md)
+- [Migração, falhas e reversão](docs/MIGRATION.md)
+- [Arquitetura e integridade](docs/ARCHITECTURE.md)
+- [Testes reproduzíveis](docs/TESTING.md)
+- [Estado da implementação e limites](docs/PROGRESS.md)
+- [Mudanças desde a versão anterior](CHANGELOG.md)

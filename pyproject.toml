@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ATTOrganizeIt"
+version = "2.0.0"
+requires-python = ">=3.10"
+dependencies = ["PyYAML>=6,<7"]
+
+[project.optional-dependencies]
+test = ["Pillow>=10"]
+
+[project.scripts]
+organizeit = "organizeit:main"
+
+[tool.setuptools]
+py-modules = ["organizeit", "attmedia"]

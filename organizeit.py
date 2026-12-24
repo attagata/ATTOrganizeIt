@@ -1,271 +1,456 @@
-# Anderson Tagata
-# Organize it (Python 3)
-# 2023/07/27 v1.0.0 first version
-# 2023/07/28 v1.1.0 added exif read feature for EXIF:DateTimeOriginal
-# 2023/07/29 v1.2.0 added exif read feature for QuickTime:CreationDate
-# 2023/07/29 v1.3.0 added Skip Argument for files already named with exif
-# 2023/07/29 v1.3.0 Remove only subfolders when is empty and keep the source folder
-# 2023/08/01 v1.3.1 Files with error to get date, send them to ERROR subfolder
-# 2023/08/01 v1.3.1 new arg --delete-temp-files to force delete of ocurrences .DS_Store or Thumbs.db
-# 2023/08/03 v1.3.2 new arg --delete-source to force delete origin files
-# 2023/08/03 v1.3.3 new arg --dont_keep_running_at_end (force to get out of 5 minutes loop)
-# 2023/08/03 v1.3.3 new arg --append_to_filename Allows to pass a name of album to be append to the filename
-# 2023/08/03 v1.3.3 new helper batch-organizeit.py allows to run organizeit separated with diff main folders
-#  USAGE: python3 batch-organizeit.py /Volumes/XYZ/Albums --dont_keep_running_at_end --skip-filename-with-exif --delete-temp-files --delete-source
+"""ATTOrganizeIt CLI. Python 3.10+."""
 
-
+import argparse
+import csv
+import hashlib
+import json
 import os
 import shutil
-import filecmp
-import time
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-import argparse
-import exiftool
+from pathlib import Path
+from threading import Lock
+from time import monotonic
 
-# Create the parser and add arguments
-parser = argparse.ArgumentParser()
-parser.add_argument('--src_dir', required=True, help='Path to the source directory')
-parser.add_argument('--dst_dir', required=True, help='Path to the destination directory')
-parser.add_argument('--skip-filename-with-exif', default=False, action='store_true',
-                    help='Skip files containing "exif" in the filename if set to True')
-parser.add_argument('--delete-temp-files', default=False, action='store_true',
-                    help='Delete temporary files (e.g., .DS_Store, Thumbs.db) if set to True')
-parser.add_argument('--delete-source', default=False, action='store_true',
-                    help='Delete the source file after moving it to the destination directory.')
-parser.add_argument('--dont_keep_running_at_end', default=False, action='store_true',
-                    help='Stop run when reaches the end.')
-parser.add_argument('--append_to_filename', dest='text_append', default='',
-                    help='Text to append to the filename of the destination.')
+import yaml
 
-args = parser.parse_args()
+from attmedia import PHOTO, SIDE, VIDEO, ext, extract, groups, location, stamp
 
-# Extract source and destination directories from the parsed arguments
-src_dir = args.src_dir
-dst_dir = args.dst_dir
-ignored_dir = os.path.join(dst_dir, 'IGNORED')
+MODES = ("copy", "move", "dry-run")
 
-# Create IGNORED directory if it doesn't exist
-try:
-    if not os.path.exists(ignored_dir):
-        os.makedirs(ignored_dir)
-except Exception as e:
-    print(f"Error creating directory {ignored_dir}: {e}")
 
-# Create a dictionary to track sequence numbers for each filename
-sequence_dict = {}
+def merge(a, b):
+    for key, value in b.items():
+        a[key] = merge(a.get(key, {}), value) if isinstance(value, dict) else value
+    return a
 
-# Initialize counters
-moved_files = 0
-ignored_files = 0
 
-# Function to get datetime from exif metadata
-def get_exif_datetime(image_path):
-    if not os.path.exists(image_path):
-        print("Error: File not found.")
-        return None
+def signature(p):
+    s = p.stat()
+    return [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns]
 
-    # Use exiftool to get EXIF metadata from the image file
-    with exiftool.ExifTool() as et:
-        tags = et.execute_json('-EXIF:DateTimeOriginal', image_path)
 
-    if tags and len(tags) > 0:
-        # Extract the 'DateTimeOriginal' tag value from the EXIF metadata
-        datetime_str = tags[0].get('EXIF:DateTimeOriginal')
+def digest(p):
+    h = hashlib.sha256()
+    with p.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(block)
+    return h.digest()
 
-        # Check if the datetime_str is not empty and not equal to '0000:00:00 00:00:00'
-        if datetime_str and datetime_str.strip() and datetime_str != '0000:00:00 00:00:00':
-            try:
-                # Parse the datetime string to a datetime object
-                return datetime.strptime(datetime_str, '%Y:%m:%d %H:%M:%S')
-            except ValueError:
-                # If there is an error parsing the datetime, print an error message and return None
-                print(f"Error parsing EXIF datetime for file {image_path}.")
-                return None
 
-    return None
+def identical(a, b):
+    return a.stat().st_size == b.stat().st_size and digest(a) == digest(b)
 
-# Function to get datetime from QuickTime metadata
-def get_exif_datetime_quicktime(image_path):
-    if not os.path.exists(image_path):
-        print("Error: File not found.")
-        return None
 
-    # Use exiftool to get QuickTime metadata from the image file
-    with exiftool.ExifTool() as et:
-        tags = et.execute_json('-QuickTime:CreationDate', image_path)
+def publish(src, dst):
+    """Publish exclusively, including across volumes. Fail closed without hard links."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        dir=dst.parent, delete=False, prefix=".att-"
+    ) as tmp:
+        part = Path(tmp.name)
+    try:
+        shutil.copy2(src, part)
+        with src.open("rb") as a, part.open("rb+") as b:
+            os.fsync(b.fileno())
+            while True:
+                chunk = a.read(1024 * 1024)
+                if chunk != b.read(1024 * 1024):
+                    raise OSError("Copy verification failed")
+                if not chunk:
+                    break
+        try:
+            os.link(part, dst)
+        except FileExistsError:
+            raise
+        except OSError:
+            # Some SMB shares lack hard links. Never replace a concurrent writer.
+            with part.open("rb") as source, dst.open("xb") as final:
+                shutil.copyfileobj(source, final, 1024 * 1024)
+                final.flush()
+                os.fsync(final.fileno())
+            shutil.copystat(part, dst)
+            with part.open("rb") as a, dst.open("rb") as b:
+                while True:
+                    block = a.read(1024 * 1024)
+                    if block != b.read(1024 * 1024):
+                        raise OSError("Final verification failed")
+                    if not block:
+                        break
+    finally:
+        part.unlink(missing_ok=True)
 
-    if tags and len(tags) > 0:
-        # Extract the 'CreationDate' tag value from the QuickTime metadata
-        datetime_str = tags[0].get('QuickTime:CreationDate')
 
-        # Check if the datetime_str is not empty and not equal to '0000:00:00 00:00:00'
-        if datetime_str and datetime_str.strip() and datetime_str != '0000:00:00 00:00:00':
-            try:
-                # Append ':00' to the timezone offset to make it in the format '+03:00'
-                datetime_str += ':00'
-                # Parse the datetime string to a datetime object with timezone information
-                return datetime.strptime(datetime_str, '%Y:%m:%d %H:%M:%S%z')
-            except ValueError:
-                # If there is an error parsing the datetime, print an error message and return None
-                print(f"Error parsing QuickTime datetime for file {image_path}.")
-                return None
-
-    return None
-
-# Function to recursively remove empty directories
-def remove_empty_dirs(dir):
+def plan(paths, rows, cfg, reserved):
+    p = paths[0]
+    kind = cfg["kind"]
+    category = (
+        "photos" if ext(p) in PHOTO else "videos" if ext(p) in VIDEO else "documents"
+    )
+    if kind not in ("universal", "migration", category):
+        return []
+    universal = kind == "universal"
+    key = kind if universal else category
+    dest = Path(cfg["destinations"][key]).resolve()
+    dt, frac, source, confidence, zone = stamp(
+        p, rows[p], [(q, rows[q]) for q in paths[1:]]
+    )
+    marker = "_exif" if source in ("DateTimeOriginal", "CreationDate", "legacy") else ""
+    day = dt.strftime("%Y%m%d")
+    geo = location(rows[p], cfg.get("cities"))
+    fields = dict(
+        YYYYMMDD=day,
+        HHmmss="XXXXXX" if source.endswith("-day") else dt.strftime("%H%M%S"),
+        SSS="XXX" if source.endswith("-day") else frac.ljust(3, "0")[:3],
+        original=p.stem,
+        YYYY=day[:4],
+        MM=day[4:6],
+        extension=ext(p).upper() or "OTHER",
+        location=geo,
+    )
+    folder = (
+        "{extension}/{YYYY}{MM}/{YYYYMMDD}"
+        if universal
+        else "{YYYY}/{MM}/{YYYYMMDD}{location}"
+    )
+    base = "{YYYYMMDD}_{HHmmss}"
+    if not universal:
+        base += "_{original}" if category == "documents" else "_{SSS}"
+    folder = dest / cfg.get("directory", folder).format(**fields)
+    base = cfg.get("filename", base).format(**fields) + cfg.get("append", "")
+    if Path(base).name != base or not base or not folder.resolve().is_relative_to(dest):
+        raise ValueError("Unsafe template")
+    seq = 0
     while True:
-        # Initialize flag to False on each iteration
-        dir_removed = False
-        for dirpath, dirnames, filenames in os.walk(dir, topdown=False):
-            # Check if the current directory is not the source directory and is empty
-            if dirpath != dir and not any(dirnames) and not any(filenames):
-                try:
-                    os.rmdir(dirpath)
-                    print(f"{datetime.now().replace(microsecond=0)} - Removed empty directory: {dirpath}")
-                    # Set flag to True if a directory has been removed
-                    dir_removed = True
-                except Exception as e:
-                    print(f"Error removing directory {dirpath}: {e}")
-        
-        # If no directories were removed in this iteration, break the loop
-        if not dir_removed:
-            break
+        stem = base + (f"_{seq:03}" if seq else "") + marker
+        result, seen = [], set()
+        for q in paths:
+            suffix = q.suffix.lower()
+            if ext(q) in SIDE and q.stem == p.name and q != p:
+                suffix = p.suffix.lower() + suffix
+            dst = folder / (stem + suffix)
+            token = str(dst).casefold()
+            if token in seen:
+                raise ValueError(f"Ambiguous suffix in {paths}")
+            seen.add(token)
+            existing = dst.exists()
+            if (
+                token in reserved
+                or dst.is_symlink()
+                or (
+                    existing
+                    and (not dst.is_file() or dst.samefile(q) or not identical(q, dst))
+                )
+            ):
+                break
+            result.append(
+                dict(
+                    src=str(q),
+                    dst=str(dst),
+                    group=str(p),
+                    source=source,
+                    confidence=confidence,
+                    fraction=frac,
+                    offset=zone,
+                    gps_resolved=bool(geo),
+                    existing=existing,
+                    before=signature(q),
+                )
+            )
+        else:
+            reserved.update(seen)
+            return result
+        seq += 1
 
-while True:
-    # Walk through the source directory recursively
-    for dirpath, dirnames, filenames in os.walk(src_dir):
-        # Iterate through each file in the current directory
-        for filename in filenames:
-            # Skip files with filenames ".DS_Store" or "Thumbs.db" if the --delete-temp-files argument is provided
-            if args.delete_temp_files and (filename.lower() == ".ds_store" or filename.lower() == "thumbs.db"):
-                try:
-                    # Remove the file and continue with the next file
-                    os.remove(os.path.join(dirpath, filename))
-                    print(f"{datetime.now().replace(microsecond=0)} - Removed temporary file: {filename}")
-                except Exception as e:
-                    print(f"Error removing temporary file {filename}: {e}")
-                continue
 
-            # Get the full path of the file
-            file = os.path.join(dirpath, filename)
+def transfer(items, mode, emit):
+    for item in items:
+        src, dst = Path(item["src"]), Path(item["dst"])
+        if signature(src) != item["before"]:
+            raise OSError(f"Source changed: {src}")
+        emit(item, "planned")
+        if mode == "dry-run":
+            continue
+        if item["existing"]:
+            if dst.is_symlink() or not identical(src, dst):
+                raise OSError(f"Destination changed: {dst}")
+        else:
+            publish(src, dst)
+        item["after"] = signature(dst)
+        emit(item, "verified")
+    for item in items:
+        if mode == "dry-run":
+            continue
+        src, dst = Path(item["src"]), Path(item["dst"])
+        if mode == "move":
+            if signature(src) != item["before"] or signature(dst) != item["after"]:
+                raise OSError("File changed during transfer")
+            src.unlink()
+        emit(item, "done")
 
-            # Check if the file already exists in the IGNORED subfolder
-            ignored_file_path = os.path.join(ignored_dir, filename)
-            if os.path.isfile(ignored_file_path):
-                try:
-                    # Move it to IGNORED and continue with the next file
-                    shutil.move(file, ignored_file_path)
-                    ignored_files += 1
-                    print(f"{datetime.now().replace(microsecond=0)} - Ignored: Moved {filename} to IGNORED.")
+
+def rollback(log, roots, targets, apply):
+    for line in log.read_text().splitlines()[::-1]:
+        row = json.loads(line)
+        if row.get("state") != "done":
+            continue
+        src, dst = Path(row["src"]), Path(row["dst"])
+        if not any(r in src.resolve().parents for r in roots) or not any(
+            t in dst.resolve().parents for t in targets
+        ):
+            raise ValueError("Outside profile")
+        if dst.is_symlink() or signature(dst) != row["after"]:
+            raise ValueError(f"Changed destination: {dst}")
+        print("restore", src)
+        if apply:
+            if row["mode"] == "move":
+                publish(dst, src)
+            elif signature(src) != row["before"] or not identical(src, dst):
+                raise ValueError("Original changed")
+            if not row["existing"] and signature(dst) == row["after"]:
+                dst.unlink()
+
+
+def run(cfg, roots, logdir):
+    mode = cfg["execution"]["mode"]
+    perf = cfg["performance"]
+    size = perf["batch_size"]
+    logdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    log = logdir / (datetime.now().strftime("%Y%m%d_%H%M%S_%f") + ".jsonl")
+    print(log)
+    lock = Lock()
+    count = errors = 0
+    start_time = monotonic()
+    reserved = set()
+    with (
+        log.open("x", encoding="utf8") as out,
+        ThreadPoolExecutor(perf["metadata_workers"]) as readers,
+        ThreadPoolExecutor(perf["transfer_workers"]) as writers,
+    ):
+
+        def emit(item, state):
+            with lock:
+                out.write(
+                    json.dumps(dict(item, mode=mode, state=state), ensure_ascii=False)
+                    + "\n"
+                )
+                out.flush()
+                if state == "verified" and mode == "move":
+                    os.fsync(out.fileno())
+
+        def fail(path, error):
+            nonlocal errors
+            errors += 1
+            emit(dict(src=str(path), error=str(error)), "error")
+            print(error, file=sys.stderr)
+
+        for root in roots:
+            for folder, dirs, files in os.walk(
+                root, onerror=lambda e: fail(e.filename, e)
+            ):
+                dirs.sort()
+                paths = []
+                for name in sorted(files):
+                    p = Path(folder) / name
+                    if (
+                        p.is_symlink()
+                        or not p.is_file()
+                        or (cfg.get("skip") and "exif" in name.lower())
+                    ):
+                        continue
+                    if name.lower() in (".ds_store", "thumbs.db"):
+                        if cfg.get("clean") and mode != "dry-run":
+                            emit(dict(src=str(p)), "cleanup")
+                            p.unlink()
+                        continue
+                    paths.append(p)
+                if not paths:
                     continue
-                except Exception as e:
-                    print(f"Error moving file {file} to {ignored_file_path}: {e}")
-
-            # Check if the path is a file
-            if os.path.isfile(file):
-                # If --ignore-filename-with-exif is set to True and 'exif' is in the filename, skip this file
-                if args.skip_filename_with_exif and 'exif' in filename.lower():
-                    print(f"{datetime.now().replace(microsecond=0)} - Skipping file with 'exif' in filename: {filename}")
-                    continue
-
-                # Attempt to extract datetime from EXIF data
-                dt_obj = get_exif_datetime(file)
-
-                if dt_obj is None:
-                    dt_obj = get_exif_datetime_quicktime(file)
-
-                # If no EXIF data or unable to extract datetime, use file's modification time
-                if dt_obj is None:
-                    timestamp = os.path.getmtime(file)
-                    dt_obj = datetime.fromtimestamp(timestamp)
-                    sExif = ""
-                else:
-                    # Mark file with exif case date came from exif metatag
-                    sExif = "_exif"
-
-                # Format the datetime object to 'yyyymmdd' string
-                year_month_day = dt_obj.strftime('%Y%m%d')
-                # Format the datetime object to 'hhmmss' string
-                time_format = dt_obj.strftime('%H%M%S')
-
-                # Get the file extension and convert it to uppercase
-                extension = os.path.splitext(file)[1].upper().replace(".", "")
-
-                # Construct the new directory path
-                new_dir = os.path.join(dst_dir, extension, year_month_day[:6], year_month_day)  # added another subfolder level for the day
-
-                # Check if the new directory exists, if not then create it
                 try:
-                    if not os.path.exists(new_dir):
-                        os.makedirs(new_dir)
-                except Exception as e:
-                    print(f"Error creating directory {new_dir}: {e}")
+                    batches = (paths[i : i + size] for i in range(0, len(paths), size))
+                    rows = {
+                        p: tags
+                        for batch in readers.map(extract, batches)
+                        for p, tags in batch.items()
+                    }
+                    bundles = (
+                        [[p] for p in paths]
+                        if cfg["kind"] == "universal"
+                        else list(groups(rows, cfg.get("related_files", {})))
+                    )
+                except Exception as exc:
+                    fail(folder, exc)
+                    continue
+                for start in range(0, len(bundles), size):
+                    tasks = []
+                    for group in bundles[start : start + size]:
+                        try:
+                            items = plan(group, rows, cfg, reserved)
+                            if items:
+                                tasks.append(
+                                    (
+                                        group[0],
+                                        writers.submit(transfer, items, mode, emit),
+                                    )
+                                )
+                                count += len(items)
+                        except Exception as exc:
+                            fail(group[0], exc)
+                    for path, task in tasks:
+                        try:
+                            task.result()
+                        except Exception as exc:
+                            fail(path, exc)
+                    print(
+                        f"planned={count} errors={errors} rate={count / max(0.001, monotonic() - start_time):.1f}/s",
+                        flush=True,
+                    )
+                if mode != "dry-run":
+                    reserved.clear()
+            if (
+                not errors
+                and mode == "move"
+                and cfg["execution"].get("remove_empty_directories") is True
+            ):
+                for folder, _, _ in os.walk(root, topdown=False):
+                    if Path(folder) != root:
+                        try:
+                            Path(folder).rmdir()
+                        except OSError:
+                            pass
+    return int(bool(errors))
 
-                # Construct the new filename without the sequence number
-                new_filename_without_seq = f"{year_month_day}_{time_format}"
 
-                # Append the value of TEXT_APPEND to the new_filename
-                new_filename_without_seq += args.text_append
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="organizeit")
+    parser.add_argument(
+        "command",
+        nargs="?",
+        choices=["run", "validate", "review", "history", "rollback", "profiles"],
+    )
+    parser.add_argument("profile", nargs="?")
+    parser.add_argument("--config", type=Path, default=Path("config"))
+    parser.add_argument("--source", "--src_dir", action="append")
+    parser.add_argument("--dst_dir")
+    parser.add_argument("--append_to_filename", default="")
+    for flag in (
+        "skip-filename-with-exif",
+        "dont_keep_running_at_end",
+        "delete-temp-files",
+        "apply",
+    ):
+        parser.add_argument("--" + flag, action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    for mode in MODES:
+        modes.add_argument("--" + mode, dest="mode", action="store_const", const=mode)
+    modes.add_argument(
+        "--delete-source", dest="mode", action="store_const", const="move"
+    )
+    parser.add_argument("--workers", type=int)
+    parser.add_argument("--confidence", default="low")
+    parser.add_argument("--log", type=Path)
+    args = parser.parse_args(argv)
+    folder = args.config / "profiles"
+    if args.command == "profiles":
+        print(*(p.stem for p in sorted(folder.glob("*.yaml"))), sep="\n")
+        return 0
+    cfg = dict(
+        execution=dict(mode="dry-run"),
+        performance=dict(batch_size=100, metadata_workers=2, transfer_workers=1),
+    )
+    if args.command is None:
+        if not args.source or not args.dst_dir:
+            parser.error("Use run PROFILE or --src_dir SRC --dst_dir DST")
+        cfg.update(
+            kind="universal",
+            destinations={"universal": args.dst_dir},
+            skip=args.skip_filename_with_exif,
+            clean=args.delete_temp_files,
+            append=args.append_to_filename,
+        )
+        cfg["execution"]["mode"] = "copy"
+    else:
+        if (args.config / "defaults.yaml").exists():
+            merge(
+                cfg, yaml.safe_load((args.config / "defaults.yaml").read_text()) or {}
+            )
+        if args.profile:
+            if Path(args.profile).name != args.profile:
+                parser.error("Invalid profile")
+            merge(cfg, yaml.safe_load((folder / (args.profile + ".yaml")).read_text()))
+        elif args.command not in ("review", "history"):
+            parser.error("Profile required")
+    logdir = Path(cfg.get("logs", "logs")).resolve()
+    if args.command in ("review", "history"):
+        for log in sorted(logdir.glob("*.jsonl")):
+            if args.command == "history":
+                print(log)
+            else:
+                with log.open() as stream:
+                    for line in stream:
+                        row = json.loads(line)
+                        if (
+                            row.get("confidence") == args.confidence
+                            and row["state"] == "planned"
+                        ):
+                            print(line.strip())
+        return 0
+    if args.mode:
+        cfg["execution"]["mode"] = args.mode
+    if args.workers is not None:
+        cfg["performance"]["metadata_workers"] = args.workers
+    kind = cfg["kind"]
+    if (
+        kind not in ("photos", "videos", "migration", "documents", "universal")
+        or cfg["execution"]["mode"] not in MODES
+    ):
+        parser.error("Invalid kind or mode")
+    if any(type(v) is not int or v < 1 for v in cfg["performance"].values()):
+        parser.error("Invalid performance settings")
+    sources = args.source or cfg.get("sources") or [cfg["source"]]
+    if (
+        not isinstance(sources, list)
+        or not sources
+        or not all(isinstance(s, str) and s.strip() for s in sources)
+    ):
+        parser.error("Invalid source")
+    roots = [Path(s).resolve() for s in sources]
+    keys = ["photos", "videos", "documents"] if kind == "migration" else [kind]
+    if any(
+        not isinstance(cfg["destinations"].get(k), str)
+        or not cfg["destinations"][k].strip()
+        for k in keys
+    ):
+        parser.error("Invalid destination")
+    targets = [Path(cfg["destinations"][key]).resolve() for key in keys]
+    if any(t == Path(t.anchor) or (t.exists() and not t.is_dir()) for t in targets):
+        parser.error("Invalid destination")
+    for i, r in enumerate(roots):
+        if not r.is_dir() or any(
+            r.is_relative_to(t) or t.is_relative_to(r)
+            for t in targets + roots[i + 1 :] + [logdir]
+        ):
+            parser.error("Missing or overlapping source")
+    if args.command == "rollback":
+        if cfg["execution"].get("rollback_enabled") is False:
+            parser.error("Rollback disabled")
+        if not args.log or args.log.resolve().parent != logdir:
+            parser.error("Use a log from this profile's log directory")
+        rollback(args.log, roots, targets, args.apply)
+        return 0
+    if args.apply:
+        parser.error("--apply is only for rollback")
+    if not shutil.which("exiftool"):
+        parser.error("Install ExifTool first")
+    if cfg.get("cities_csv"):
+        with open(cfg["cities_csv"], encoding="utf8") as f:
+            cfg["cities"] = list(csv.DictReader(f))
+    if args.command == "validate":
+        return 0
+    return run(cfg, roots, logdir)
 
-                # Construct the full new filename without the sequence number
-                new_filename = f"{new_filename_without_seq}{sExif}.{extension.lower()}"
-                # Construct the new file path
-                new_file_path = os.path.join(new_dir, new_filename)
 
-                # Check if a file with the same name exists in the new directory
-                if os.path.exists(new_file_path):
-                    # If the contents of the files are the same, move it to the ignored directory
-                    try:
-                        if filecmp.cmp(file, new_file_path, shallow=True):
-                            if args.delete_source:
-                                shutil.move(file, os.path.join(ignored_dir, filename))
-                                print(f"{datetime.now().replace(microsecond=0)} - Moving duplicated file to IGNORED folder: {filename}")
-                            else:
-                                print(f"{datetime.now().replace(microsecond=0)} - Just skipping duplicated file: {filename}")
-                            ignored_files += 1
-                            continue
-                    except Exception as e:
-                        print(f"Error comparing or moving file {file} to {ignored_dir}: {e}")
-
-                    else:  # If the contents differ, increment the sequence and rename
-                        if new_filename_without_seq in sequence_dict:
-                            sequence = sequence_dict[new_filename_without_seq]
-                        else:
-                            sequence = 0
-                        new_filename = f"{new_filename_without_seq}_{str(sequence).zfill(3)}.{extension.lower()}"
-                        new_file_path = os.path.join(new_dir, new_filename)
-                        sequence_dict[new_filename_without_seq] = sequence + 1
-
-                # Calculate file size in MB
-                file_size_MB = os.path.getsize(file) / (1024 * 1024) # in Megabytes
-
-                # Move the file to the new directory using shutil.move or shutil.copy
-                if args.delete_source:
-                    try:
-                        print(f"{datetime.now().replace(microsecond=0)} - Moving: {filename} >> {new_file_path} - {file_size_MB:.2f} MB")
-                        shutil.move(file, new_file_path)
-                    except Exception as e:
-                        print(f"Error moving file {file} to {new_file_path}: {e}")
-                    else:
-                        moved_files += 1
-                else:
-                    try:
-                        print(f"{datetime.now().replace(microsecond=0)} - Copying: {filename} >> {new_file_path} - {file_size_MB:.2f} MB")
-                        shutil.copy(file, new_file_path)
-                    except Exception as e:
-                        print(f"Error copying file {file} to {new_file_path}: {e}")
-                    else:
-                        moved_files += 1
-
-    # Remove empty directories
-    remove_empty_dirs(src_dir)
-
-    print(f"{datetime.now().replace(microsecond=0)} - Total moved files: {moved_files}")
-    print(f"{datetime.now().replace(microsecond=0)} - Total ignored files: {ignored_files}")
-
-    if args.dont_keep_running_at_end:
-        exit(0)
-
-    # Wait for 5 minutes before the next iteration
-    time.sleep(300)
+if __name__ == "__main__":
+    sys.exit(main())
